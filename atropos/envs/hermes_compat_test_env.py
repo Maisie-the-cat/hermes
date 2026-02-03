@@ -1,70 +1,63 @@
 """
-Hermes-Agent (Atropos-compatible) smoke environment.
+Hermes-Agent + Atropos (Nomad sandbox) compatibility smoke environment.
 
-This is a minimal `BaseEnv` environment that uses Hermes-Agent's Atropos-backed
-runner (`AtroposAIAgent`) and can be exercised via `BaseEnv`'s `process` mode.
+This environment is intended to validate, end-to-end:
+  BaseEnv.process -> AgentEnv -> ToolExecutor (batched) -> Nomad SlotPool -> sandbox_server
 
-This deliberately does NOT use slot multiplexing / sandboxes yet (stage 1).
+It forces the model to use a sandbox tool by asking it to run a command that
+generates a high-entropy token inside the sandbox, then repeat it exactly.
+
+Run (process mode):
+  uv run python -m atropos.envs.hermes_compat_test_env process --env.use_wandb false --env.total_steps 2 --env.group_size 1
 """
 
 from __future__ import annotations
 
-import json
 import os
-import uuid
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Tuple
 
 from dotenv import load_dotenv
 from pydantic import Field
 
-from atroposlib.envs.base import APIServerConfig, BaseEnv, BaseEnvConfig, Item
+from atroposlib.envs.base import APIServerConfig, Item
+
+from ..agent import AgentConfig, AgentResult
+from ..tools import ToolCall
+from .agent_env import AgentEnv, AgentEnvConfig
 
 load_dotenv()
 
 
-def _build_forced_tool_item() -> Item:
-    """
-    Construct a task that *cannot* be completed reliably without executing a tool.
-
-    We generate a high-entropy token *inside the tool execution* and ask the agent to
-    repeat it exactly. Scoring verifies that:
-      - a terminal tool call occurred (role="tool" message present), and
-      - the final answer matches the tool stdout exactly.
-    """
+def _forced_tool_item() -> Item:
+    # Use double quotes in the shell command and show JSON escaping explicitly.
+    # This avoids invalid JSON escapes like `\\'` (not valid JSON) that some models produce.
+    cmd = 'python -c "import secrets; print(secrets.token_hex(16))"'
     return {
-        "command": "python -c \"import secrets; print(secrets.token_hex(16))\"",
+        "command": cmd,
         "prompt": (
-            "Use the terminal tool to run:\n"
-            "python -c \"import secrets; print(secrets.token_hex(16))\"\n"
-            "Then answer with EXACTLY what it printed and nothing else."
+            "You are acting as an agent inside a sandboxed environment.\n"
+            "You MUST use the terminal tool to execute commands.\n"
+            "Run this exact command:\n"
+            f"{cmd}\n"
+            "When you call the tool, use valid JSON inside <tool_call>. Example:\n"
+            '<tool_call>{"name": "terminal", "arguments": {"command": '
+            '"python -c \\\\"import secrets; print(secrets.token_hex(16))\\\\""}}'
+            "</tool_call>\n"
+            "Then respond with EXACTLY what it printed (the hex token) and nothing else.\n"
+            "Do not guess. Do not explain."
         ),
     }
 
 
-TEST_ITEMS: List[Item] = [
-    _build_forced_tool_item(),
-    _build_forced_tool_item(),
-]
-
-
-class HermesCompatTestEnvConfig(BaseEnvConfig):
-    """Config for HermesCompatTestEnv."""
-
+class HermesCompatTestEnvConfig(AgentEnvConfig):
     server_base_url: str = Field(
-        default="http://localhost:11434",
+        default="http://127.0.0.1:8080",
         description="Base URL for an OpenAI-compatible chat server (without /v1).",
     )
     server_model: str = Field(default="glm-4.7-flash", description="Model name")
 
 
-class HermesCompatTestEnv(BaseEnv):
-    """
-    Minimal BaseEnv that runs Hermes-Agent's Atropos-compatible agent loop.
-
-    Run (process mode):
-      uv run atropos-agent-hermes-compat-test process --env.use_wandb false --env.total_steps 2 --env.group_size 1
-    """
-
+class HermesCompatTestEnv(AgentEnv[HermesCompatTestEnvConfig]):
     name = "hermes_compat_test_env"
     env_config_cls = HermesCompatTestEnvConfig
 
@@ -75,23 +68,8 @@ class HermesCompatTestEnv(BaseEnv):
         slurm: bool = False,
         testing: bool = False,
     ):
-        super().__init__(config=config, server_configs=server_configs, slurm=slurm, testing=testing)
+        super().__init__(config, server_configs, slurm, testing)
         self._iter = 0
-
-        from atropos_compatible_agent import AtroposAIAgent  # noqa: WPS433
-
-        # Only expose terminal for this smoke env.
-        self._agent = AtroposAIAgent(
-            server=self.server,
-            tokenizer=self.tokenizer,
-            model=getattr(config, "server_model", "local"),
-            max_iterations=8,
-            enabled_toolsets=["terminal"],
-            tool_delay=0.0,
-            # Let the server decide token limits; we care about tool calling correctness here.
-            max_tokens=None,
-            temperature=None,
-        )
 
     @classmethod
     def config_init(cls) -> Tuple[HermesCompatTestEnvConfig, List[APIServerConfig]]:
@@ -99,15 +77,13 @@ class HermesCompatTestEnv(BaseEnv):
             os.getenv("ATROPOS_SERVER_BASE_URL")
             or os.getenv("OPENAI_BASE_URL")
             or os.getenv("LLM_BASE_URL")
-            or "http://localhost:11434"
+            or "http://127.0.0.1:8080"
         )
         model = os.getenv("ATROPOS_SERVER_MODEL") or os.getenv("LLM_MODEL") or "glm-4.7-flash"
-        # Never pass through real API keys in this smoke env (they will be printed by BaseEnv config logging).
-        # Local OpenAI-compatible servers typically ignore the API key anyway.
-        api_key = "local"
+        api_key = os.getenv("ATROPOS_SERVER_API_KEY") or os.getenv("OPENAI_API_KEY") or "local"
 
         env_config = HermesCompatTestEnvConfig(
-            tokenizer_name="Qwen/Qwen2.5-1.5B-Instruct",
+            tokenizer_name="Qwen/Qwen2.5-1.5B-Instruct",  # tokenization only
             group_size=1,
             use_wandb=False,
             include_messages=True,
@@ -116,13 +92,18 @@ class HermesCompatTestEnv(BaseEnv):
             batch_size=1,
             server_base_url=base_url,
             server_model=model,
+            # Tooling: sandbox-only terminal.
+            enabled_toolsets=["terminal"],
+            disabled_toolsets=[],
+            # Default to Nomad sandboxing; users can override via --env.* args.
+            sandbox_image=os.getenv("ATROPOS_SANDBOX_IMAGE") or "atropos-sandbox:local",
+            purge_job_on_shutdown=True,
         )
 
         server_configs = [
             APIServerConfig(
-                server_type="openai",
                 model_name=model,
-                base_url=f"{base_url}/v1",
+                base_url=f"{base_url.rstrip('/')}/v1",
                 api_key=api_key,
                 num_max_requests_at_once=1,
                 num_requests_for_eval=1,
@@ -131,77 +112,55 @@ class HermesCompatTestEnv(BaseEnv):
         ]
         return env_config, server_configs
 
-    async def setup(self):
+    async def setup_agent_env(self) -> None:
         return None
 
     async def get_next_item(self) -> Item:
-        # Regenerate token per task to avoid leakage across steps.
-        item = _build_forced_tool_item()
         self._iter += 1
-        return item
+        return _forced_tool_item()
 
-    async def collect_trajectory(self, item: Item):
-        prompt = item.get("prompt", "")
+    def build_task(self, item: Item) -> str:
+        return str(item.get("prompt") or "")
 
-        result = await self._agent.run_conversation_async(
-            prompt,
-            task_id=str(uuid.uuid4()),
+    def build_agent_config(self, item: Item) -> AgentConfig:  # noqa: ARG002
+        # Avoid imposing max_tokens by default; tool-tag responses can be long for some models.
+        return AgentConfig(
+            max_steps=min(8, int(self.config.agent_max_steps)),
+            temperature=0.2,
+            max_tokens=None,
         )
 
-        final = (result.get("final_response") or "").strip()
+    async def score_trajectory(self, item: Item, final_response: str) -> float:
+        # Scoring happens in verify_and_score_trajectory so we can inspect tool results.
+        _ = (item, final_response)
+        return 0.0
 
-        # Verify the agent actually executed the tool by extracting stdout from the tool message.
+    async def verify_and_score_trajectory(
+        self,
+        item: Item,
+        final_response: str,
+        *,
+        trajectory_id: str,  # noqa: ARG002
+        exec_tool,  # noqa: ARG002
+        agent_result: AgentResult | None = None,
+    ) -> tuple[float, Dict[str, Any]]:
+        if agent_result is None:
+            return 0.0, {"error": "Missing agent_result"}
+
         observed: str = ""
-        saw_tool = False
-        for msg in result.get("messages", []):
-            if msg.get("role") == "tool":
-                saw_tool = True
-                # Tool messages contain JSON strings from terminal tool.
-                try:
-                    payload = json.loads(msg.get("content") or "{}")
-                    out = (payload.get("output") or "").strip()
-                    if out:
-                        observed = out.splitlines()[-1].strip()
-                except Exception:
-                    continue
-        # Pass if:
-        # - a tool call occurred, and
-        # - the final answer matches the observed stdout exactly.
-        score = 1.0 if saw_tool and observed and final == observed else 0.0
+        tool_ok = False
+        for step in agent_result.steps:
+            for res in step.tool_results:
+                if not res.success:
+                    return 0.0, {"error": res.error, "output": res.output}
+                out = (res.output or "").strip()
+                if out:
+                    observed = out.splitlines()[-1].strip()
+                    tool_ok = True
 
-        # Tokenization fallback: build tokens/masks from final prompt + completion.
-        # Note: this is sufficient for smoke testing; production training should
-        # use a backend that supports ManagedServer state tracking.
-        system_prompt = result.get("system_prompt")
-        messages: List[Dict[str, str]] = result.get("messages", [])
-        prompt_messages = messages[:-1] if messages and messages[-1].get("role") == "assistant" else messages
-
-        if system_prompt:
-            prompt_messages = [{"role": "system", "content": system_prompt}] + prompt_messages
-
-        if hasattr(self.tokenizer, "apply_chat_template"):
-            prompt_text = self.tokenizer.apply_chat_template(
-                prompt_messages, tokenize=False, add_generation_prompt=True
-            )
-            prompt_tokens = self.tokenizer.encode(prompt_text, add_special_tokens=False)
-        else:
-            prompt_text = "\n".join([f"{m['role']}: {m['content']}" for m in prompt_messages])
-            prompt_tokens = self.tokenizer.encode(prompt_text, add_special_tokens=True)
-
-        output_tokens = self.tokenizer.encode(final, add_special_tokens=False)
-
-        scored = {
-            "tokens": prompt_tokens + output_tokens,
-            "masks": ([-100] * len(prompt_tokens)) + output_tokens,
-            "scores": score,
-            "messages": prompt_messages + [{"role": "assistant", "content": final}],
-        }
-
-        return scored, []
-
-    async def evaluate(self, *args, **kwargs):  # noqa: ARG002
-        # Minimal eval hook for BaseEnv abstract method.
-        return {}
+        final = (final_response or "").strip()
+        score = 1.0 if tool_ok and agent_result.total_tool_calls > 0 and observed and final == observed else 0.0
+        return score, {"observed": observed, "tool_calls": agent_result.total_tool_calls, "command": item.get("command")}
 
 
 if __name__ == "__main__":
